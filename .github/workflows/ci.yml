@@ -97,8 +97,12 @@ jobs:
 
       - name: Run test suite
         working-directory: ./python_backend
+        env:
+          VITE_SUPABASE_URL: https://test.supabase.co
+          VITE_SUPABASE_ANON_KEY: test-anon-key
+          OFFLINE_MODE: "true"
         run: |
-          python tests/test_pipeline.py || echo "Pipeline tests completed"
+          python tests/test_pipeline.py
 
   # ────────────────────────────────────────
   # Docker: Build & Push Images (Conditional on Secrets)
@@ -106,7 +110,7 @@ jobs:
   docker-build-push:
     runs-on: ubuntu-latest
     needs: [frontend-lint-build, node-gateway-lint-test, python-ml-lint-test]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.DOCKER_HUB_USERNAME != '' && secrets.DOCKER_HUB_TOKEN != ''
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
 
     permissions:
       contents: read
@@ -115,16 +119,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check Docker Hub secrets
+        id: check-secrets
+        env:
+          DOCKER_HUB_USERNAME: ${{ secrets.DOCKER_HUB_USERNAME }}
+          DOCKER_HUB_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
+        run: |
+          if [ -n "$DOCKER_HUB_USERNAME" ] && [ -n "$DOCKER_HUB_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Docker Hub secrets not configured; skipping Docker build & push."
+          fi
+
       - name: Set up Docker Buildx
+        if: steps.check-secrets.outputs.enabled == 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to Docker Hub
+        if: steps.check-secrets.outputs.enabled == 'true'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_TOKEN }}
 
       - name: Extract metadata - Frontend
+        if: steps.check-secrets.outputs.enabled == 'true'
         id: meta-frontend
         uses: docker/metadata-action@v5
         with:
@@ -136,6 +156,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push Frontend
+        if: steps.check-secrets.outputs.enabled == 'true'
         uses: docker/build-push-action@v5
         with:
           context: .
@@ -147,6 +168,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Extract metadata - Node Gateway
+        if: steps.check-secrets.outputs.enabled == 'true'
         id: meta-node
         uses: docker/metadata-action@v5
         with:
@@ -158,6 +180,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push Node Gateway
+        if: steps.check-secrets.outputs.enabled == 'true'
         uses: docker/build-push-action@v5
         with:
           context: ./node_backend
@@ -169,6 +192,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Extract metadata - Python Engine
+        if: steps.check-secrets.outputs.enabled == 'true'
         id: meta-python
         uses: docker/metadata-action@v5
         with:
@@ -180,6 +204,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push Python Engine
+        if: steps.check-secrets.outputs.enabled == 'true'
         uses: docker/build-push-action@v5
         with:
           context: ./python_backend
