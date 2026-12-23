@@ -65,9 +65,10 @@ const DocumentUpload = ({ onUploadComplete }: DocumentUploadProps) => {
         let finalPath = `${userId}/${Date.now()}_${safeName}`;
         let uploadSucceeded = false;
 
-        // Attempt 1: Upload to Supabase Storage if URL is not a placeholder
+        // Attempt 1: Upload to Supabase Storage unless offline mode is enabled or URL is a placeholder
         const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-        if (supabaseUrl && !supabaseUrl.includes("placeholder") && !supabaseUrl.includes("harbkllyyyatxqwolsea")) {
+        const isOfflineMode = import.meta.env.VITE_OFFLINE_MODE === "true";
+        if (!isOfflineMode && supabaseUrl && !supabaseUrl.includes("placeholder")) {
           try {
             await new Promise<void>((resolve, reject) => {
               const xhr = new XMLHttpRequest();

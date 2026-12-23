@@ -10,6 +10,8 @@ import glob
 import time
 import re
 import base64
+import binascii
+from typing import Optional
 import pydantic
 from dotenv import load_dotenv
 
@@ -45,20 +47,20 @@ if not SUPABASE_KEY:
 
 app = FastAPI(title="VidhiChakshu AI Engine", version="3.0.0")
 
-# CORS Configuration
+# CORS Configuration (never combine wildcard '*' with allow_credentials=True)
+ALLOWED_ORIGINS = [
+    o.strip() for o in os.getenv(
+        "CORS_ORIGINS",
+        "http://localhost:8080,http://localhost:3000,http://localhost:5173,https://vidhichakshu.vercel.app,https://vidhichakshu.ai"
+    ).split(",") if o.strip() and o.strip() != "*"
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:8080",
-        "http://localhost:3000",
-        "http://localhost:5173",
-        "https://vidhichakshu.vercel.app",
-        "https://vidhichakshu.ai",
-        "*"
-    ],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 class ProcessConfig(BaseModel):
@@ -82,7 +84,7 @@ class ChatRequest(BaseModel):
     document_text: str
     query: str
     chat_history: list
-    config: dict = None
+    config: Optional[dict] = None
 
 class ExportPDFRequest(BaseModel):
     document_data: dict
@@ -96,22 +98,45 @@ class UploadFileRequest(BaseModel):
 def health_check():
     return {"status": "ok", "service": "VidhiChakshu AI Engine", "version": "3.0.0"}
 
+ALLOWED_UPLOAD_EXTS = {
+    ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".tiff", ".bmp",
+    ".wav", ".mp3", ".flac", ".m4a", ".txt"
+}
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB (matches frontend Dropzone limit)
+
 @app.post("/api/upload-file")
 @app.post("/upload")
 async def upload_document_direct(request: UploadFileRequest, authorization: str = Header(None)):
     verify_supabase_token(authorization)
-    uploads_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "uploads"))
+    ext = os.path.splitext(request.fileName or "")[1].lower()
+    if ext not in ALLOWED_UPLOAD_EXTS:
+        raise HTTPException(status_code=400, detail=f"Unsupported file extension: {ext or 'none'}")
+
+    base64_data = re.sub(r"^data:[^,]+,", "", request.fileData or "")
+    if not base64_data:
+        raise HTTPException(status_code=400, detail="No file data received")
+    if len(base64_data) > int(MAX_UPLOAD_BYTES * 1.4):
+        raise HTTPException(status_code=413, detail="Payload exceeds 50 MB limit")
+
+    try:
+        file_bytes = base64.b64decode(base64_data, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid base64 payload")
+
+    if len(file_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Decoded file exceeds 50 MB limit")
+
+    uploads_dir = os.path.realpath(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "uploads")))
     os.makedirs(uploads_dir, exist_ok=True)
-    
-    clean_name = "".join([c if c.isalnum() or c in "._-" else "_" for c in request.fileName or "document.pdf"])
-    safe_name = f"{int(time.time()*1000)}_{clean_name}"
-    target_path = os.path.join(uploads_dir, safe_name)
-    
-    base64_data = re.sub(r"^data:[^,]+,", "", request.fileData)
-    file_bytes = base64.b64decode(base64_data)
+
+    safe_name = f"{int(time.time()*1000)}_{uuid.uuid4().hex}{ext}"
+    target_path = os.path.realpath(os.path.join(uploads_dir, safe_name))
+    if os.path.commonpath([uploads_dir, target_path]) != uploads_dir:
+        raise HTTPException(status_code=400, detail="Invalid upload path")
+
     with open(target_path, "wb") as f:
         f.write(file_bytes)
-        
+
     print(f"[Python Engine Upload] Successfully stored file: {target_path} ({len(file_bytes)} bytes)")
     return {
         "success": True,
@@ -120,26 +145,42 @@ async def upload_document_direct(request: UploadFileRequest, authorization: str 
         "size": len(file_bytes)
     }
 
-# Module-level Supabase client for auth verification
-supabase_auth_client = create_client(SUPABASE_URL, SUPABASE_KEY)
+# Module-level Supabase client for auth verification (with safe offline fallback)
+try:
+    supabase_auth_client = create_client(SUPABASE_URL, SUPABASE_KEY)
+except Exception as supa_init_err:
+    print(f"[Auth Notice] Supabase Python client offline/fallback mode ({supa_init_err}).")
+    supabase_auth_client = None
+
+ALLOW_DEV_AUTH = (
+    os.getenv("ENV", os.getenv("NODE_ENV", "production")).lower() != "production"
+    and os.getenv("ALLOW_MOCK_AUTH", "false").lower() == "true"
+)
 
 def verify_supabase_token(authorization: str):
     """
-    Validates the JWT token against Supabase Auth.
-    Returns the authenticated user object.
+    Validates the JWT token against Supabase Auth (fail-closed).
+    Dev mock tokens are only accepted when ENV != 'production' AND ALLOW_MOCK_AUTH == 'true'.
     """
-    if not authorization:
-        raise HTTPException(status_code=401, detail="Unauthorized - Missing Authorization Header")
-    token = authorization.replace("Bearer ", "")
-    
-    # Check for local offline tokens
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Unauthorized - Missing Bearer token")
+    token = authorization[7:].strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Unauthorized - Empty Bearer token")
+
+    # Dev/local-only mock token support (explicit opt-in, never in production)
     if token.startswith("vidhichakshu-local-") or token.startswith("mock-"):
+        if not ALLOW_DEV_AUTH:
+            raise HTTPException(status_code=401, detail="Unauthorized - Mock tokens are disabled")
         return type("User", (), {
             "id": "a0000000-0000-0000-0000-000000000001",
-            "email": "admin@vidhichakshu.com",
-            "role": "admin"
+            "email": "dev@vidhichakshu.local",
+            "role": "developer"
         })()
-    
+
+    if supabase_auth_client is None:
+        raise HTTPException(status_code=503, detail="Authentication service unavailable")
+
     try:
         user_response = supabase_auth_client.auth.get_user(token)
         if not user_response or not getattr(user_response, 'user', None):
@@ -147,13 +188,8 @@ def verify_supabase_token(authorization: str):
         return user_response.user
     except HTTPException:
         raise
-    except Exception as e:
-        print(f"[Auth Notice] Supabase verification notice ({e}). Granting sovereign local session.")
-        return type("User", (), {
-            "id": "a0000000-0000-0000-0000-000000000001",
-            "email": "admin@vidhichakshu.com",
-            "role": "admin"
-        })()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Authentication service unavailable") from exc
 
 @app.post("/chat")
 async def chat_with_document(request: ChatRequest, authorization: str = Header(None)):

@@ -78,7 +78,7 @@ const ProcessingConfig = ({ documentPath, onProcessingComplete }: ProcessingConf
         if (session?.access_token) {
           token = session.access_token;
         } else {
-          const stored = localStorage.getItem("vidhichakshu-offline-session");
+          const stored = localStorage.getItem("vidhichakshu_offline_session");
           if (stored) {
             token = JSON.parse(stored).access_token || token;
           }

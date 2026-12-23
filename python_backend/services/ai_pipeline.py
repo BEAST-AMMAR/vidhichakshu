@@ -39,16 +39,22 @@ def get_supabase_client(auth_token: str = None):
     """
     Creates a Supabase client. Uses provided JWT auth_token, with fallback
     to SUPABASE_SERVICE_ROLE_KEY or SUPABASE_KEY for background storage tasks.
+    Returns None if Supabase client initialization fails (e.g. non-JWT publishable key or offline mode).
     """
-    if auth_token:
-        token = auth_token.replace("Bearer ", "")
-        opts = ClientOptions(headers={"Authorization": f"Bearer {token}"})
-        return create_client(SUPABASE_URL, SUPABASE_KEY, options=opts)
-    
-    key = SUPABASE_SERVICE_ROLE_KEY or SUPABASE_KEY
-    return create_client(SUPABASE_URL, key)
+    try:
+        if auth_token:
+            token = auth_token.replace("Bearer ", "")
+            opts = ClientOptions(headers={"Authorization": f"Bearer {token}"})
+            return create_client(SUPABASE_URL, SUPABASE_KEY, options=opts)
+        
+        key = SUPABASE_SERVICE_ROLE_KEY or SUPABASE_KEY
+        return create_client(SUPABASE_URL, key)
+    except Exception as e:
+        print(f"[VidhiChakshu Supabase Notice]: Client unavailable ({e}). Using local mode.")
+        return None
 
 _ollama_cache = {"alive": None, "ts": 0}
+_openrouter_cooldown = {"until": 0, "reason": ""}
 
 def is_ollama_alive() -> bool:
     """Fast non-blocking check whether local Ollama daemon is active, cached for 20 seconds."""
@@ -132,8 +138,12 @@ def call_openrouter(
     Calls OpenRouter multi-provider API for cloud-based inference.
     Supports multi-modal vision inputs for historical script recognition.
     """
+    import time
     if not OPENROUTER_API_KEY or OPENROUTER_API_KEY in ["your-openrouter-api-key", "placeholder-key"] or OPENROUTER_API_KEY.startswith("your-"):
         raise Exception("OpenRouter API key is not configured in .env.")
+
+    if time.time() < _openrouter_cooldown["until"]:
+        raise Exception(f"OpenRouter in cooldown ({_openrouter_cooldown['reason']}).")
 
     url = "https://openrouter.ai/api/v1/chat/completions"
     headers = {
@@ -166,10 +176,6 @@ def call_openrouter(
             "openrouter/free",
             "google/gemma-4-31b-it:free",
             "google/gemma-4-26b-a4b-it:free",
-            "inclusionai/ling-3.0-flash:free",
-            "nvidia/nemotron-3-nano-30b-a3b:free",
-            "meta-llama/llama-3.3-70b-instruct:free",
-            "openrouter/auto"
         ]
     
     messages = [
@@ -180,23 +186,25 @@ def call_openrouter(
     last_exception = None
     
     for model_id in candidate_models:
-        attempts = [{"use_rf": True}] if is_json else [{"use_rf": False}]
-        if is_json:
-            attempts.append({"use_rf": False})
+        attempts = [{"use_rf": True}, {"use_rf": False}] if is_json else [{"use_rf": False}]
 
         for attempt in attempts:
             payload = {
                 "model": model_id,
-                "messages": messages
+                "messages": messages,
+                "max_tokens": 1200
             }
             if is_json and attempt["use_rf"]:
                 payload["response_format"] = {"type": "json_object"}
                 
             try:
-                response = requests.post(url, headers=headers, json=payload, timeout=75)
+                response = requests.post(url, headers=headers, json=payload, timeout=20)
                 if response.status_code == 200:
                     result = response.json()
-                    content = result["choices"][0]["message"]["content"]
+                    msg = result["choices"][0]["message"]
+                    content = (msg.get("content") or "").strip()
+                    if not content:
+                        raise Exception(f"Model {model_id} returned empty content")
                     if is_json:
                         content = content.replace("```json", "").replace("```", "").strip()
                         start = content.find("{")
@@ -208,11 +216,20 @@ def call_openrouter(
                 else:
                     last_exception = Exception(f"OpenRouter Error ({response.status_code}): {response.text}")
                     print(f"[OpenRouter Notice] Model {model_id} returned status {response.status_code}.")
+                    if response.status_code in (401, 402):
+                        raise last_exception
+                    # Only retry without response_format if the error was 400 (unsupported param); otherwise move to next model
+                    if response.status_code != 400:
+                        break
             except Exception as e:
                 last_exception = e
                 print(f"[OpenRouter Notice] Request to {model_id} failed: {e}.")
+                if "OpenRouter Error (401)" in str(e) or "OpenRouter Error (402)" in str(e):
+                    raise last_exception
 
     if last_exception:
+        _openrouter_cooldown["until"] = time.time() + 30
+        _openrouter_cooldown["reason"] = str(last_exception)[:120]
         raise last_exception
     raise Exception("OpenRouter request failed for all candidate models.")
 
@@ -327,14 +344,18 @@ def call_llm_hybrid(
         except Exception as e:
             print(f"[Ollama Primary Notice]: {e}. Attempting Phi-4 mini local fallback...")
             try:
-                return call_ollama(system_prompt, user_prompt, is_json=is_json, model="phi4-mini:q4_K_M")
-            except Exception:
+                return call_ollama(system_prompt, user_prompt, is_json=is_json, model="phi4-mini:latest", image_b64=image_b64)
+            except Exception as e2:
+                if image_b64:
+                    raise Exception(f"Local vision models unavailable: {e2}")
                 return fallback_sovereign_intelligence(system_prompt, user_prompt, is_json=is_json)
 
     elif mode == "cloud":
         try:
             return call_openrouter(system_prompt, user_prompt, is_json=is_json, image_b64=image_b64, mime_type=mime_type)
         except Exception as cloud_err:
+            if image_b64:
+                raise Exception(f"Cloud vision models unavailable: {cloud_err}")
             print(f"[Cloud Fallback Notice]: OpenRouter failed ({cloud_err}). Using Sovereign Local Intelligence.")
             return fallback_sovereign_intelligence(system_prompt, user_prompt, is_json=is_json)
 
@@ -345,33 +366,40 @@ def call_llm_hybrid(
             try:
                 return call_openrouter(system_prompt, user_prompt, is_json=is_json, image_b64=image_b64, mime_type=mime_type)
             except Exception as cloud_err:
+                if image_b64:
+                    raise Exception(f"Vision models unavailable (Ollama: {local_err}; OpenRouter: {cloud_err})")
                 print(f"[VidhiChakshu Sovereign Offline Notice]: Both Ollama and OpenRouter unavailable. Using built-in Sovereign Intelligence Extractor.")
                 return fallback_sovereign_intelligence(system_prompt, user_prompt, is_json=is_json)
 
-def extract_text_from_pdf(file_bytes: bytes) -> str:
+def extract_text_from_pdf(file_bytes: bytes, config: dict = None) -> str:
     """
     Robust PDF text extraction using PyMuPDF (fitz).
-    If extracted raw text is insufficient (scanned PDF), renders pages as images
-    and processes via OCR / Vision pipeline.
+    If extracted raw text is insufficient (scanned PDF) or Historical HTR is enabled,
+    renders pages as images and processes via OCR / Historical Vision pipeline.
     """
     text = ""
+    htr_enabled = bool((config or {}).get("enableHistoricalHTR"))
     with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_pdf:
         temp_pdf.write(file_bytes)
         temp_pdf.flush()
         try:
             doc = fitz.open(temp_pdf.name)
-            for page in doc:
-                text += page.get_text()
+            if not htr_enabled:
+                for page in doc:
+                    text += page.get_text()
             
-            if not text or len(text.strip()) < 30:
-                print("[VidhiChakshu PDF] Scanned PDF detected. Rendering pages for OCR...")
+            if htr_enabled or not text or len(text.strip()) < 30:
+                print("[VidhiChakshu PDF] Rendering PDF pages for OCR / Historical Vision...")
                 ocr_text = ""
-                from services.htr_pipeline import process_printed_image_ocr
+                from services.htr_pipeline import process_printed_image_ocr, triage_and_transcribe_historical_doc
                 for page_num in range(len(doc)):
                     page = doc.load_page(page_num)
                     pix = page.get_pixmap(dpi=150)
                     img_bytes = pix.tobytes("png")
-                    page_ocr = process_printed_image_ocr(img_bytes)
+                    if htr_enabled:
+                        page_ocr = triage_and_transcribe_historical_doc(img_bytes, ".png", config)
+                    else:
+                        page_ocr = process_printed_image_ocr(img_bytes, config)
                     ocr_text += f"\n--- Page {page_num + 1} ---\n" + page_ocr.get("transcribed_text", "")
                 if ocr_text.strip():
                     text = ocr_text
@@ -572,6 +600,9 @@ def process_document_pipeline(document_path: str, config: dict, auth_token: str)
         ext = os.path.splitext(document_path)[1]
         extracted_text = transcribe_audio_file(file_bytes, ext)
 
+    elif is_pdf:
+        extracted_text = extract_text_from_pdf(file_bytes, config)
+
     elif is_image or config.get("enableHistoricalHTR"):
         from services.htr_pipeline import triage_and_transcribe_historical_doc
         ext = os.path.splitext(document_path)[1]
@@ -582,9 +613,6 @@ def process_document_pipeline(document_path: str, config: dict, auth_token: str)
             "confidence_score": htr_result.get("confidence_score"),
             "needs_human_verification": htr_result.get("needs_human_verification")
         }
-
-    elif is_pdf:
-        extracted_text = extract_text_from_pdf(file_bytes)
 
     elif is_text_file:
         try:
@@ -627,51 +655,72 @@ def process_document_pipeline(document_path: str, config: dict, auth_token: str)
             f"Details: {str(pii_err)}"
         )
 
-    text_for_analysis = safe_text[:15000]
+    text_for_analysis = safe_text[:6000]
     
     # 4. Archaic Revenue Lexicon Analysis
     archaic_terms = analyze_archaic_terms(safe_text)
     
-    # 5. Citizen Layman Explanation
-    layman_summary = generate_citizen_layman_explanation(text_for_analysis, config=config)
+    # 5-7. Run independent LLM intelligence tasks concurrently to avoid sequential timeouts
+    from concurrent.futures import ThreadPoolExecutor
 
-    # 6. Formal Summarization
     summary = ""
     translation = ""
     legal_analysis = {}
     entities = {}
-    
-    if config.get("enableSummarization"):
-        summary = call_llm_hybrid(
+
+    def _run_layman():
+        return generate_citizen_layman_explanation(text_for_analysis, config=config)
+
+    def _run_summary():
+        return call_llm_hybrid(
             f"You are VidhiChakshu (विधि-चक्षु), an expert Indian legal AI assistant. "
             f"Summarize the following document in exactly {config.get('summaryLength', 200)} words. "
             f"Highlight key legal provisions, rights, dates, and conclusions.",
             text_for_analysis,
             config=config
         )
-        
-    if config.get("enableTranslation") and config.get("targetLanguage") and config.get("targetLanguage") != "auto":
-        translation = call_llm_hybrid(
+
+    def _run_translation():
+        return call_llm_hybrid(
             f"You are an expert legal and historical translator for VidhiChakshu. "
             f"Translate the text accurately into {config.get('targetLanguage')}, preserving legal terms and proper names.",
             text_for_analysis,
             config=config
         )
-        
-    if config.get("enableLegalAnalysis"):
+
+    def _run_legal():
         from services.agent_rag import run_agentic_rag
-        legal_analysis = run_agentic_rag(text_for_analysis, config=config)
-        
-    if config.get("enableEntityExtraction"):
-        entities = call_llm_hybrid(
+        return run_agentic_rag(text_for_analysis, config=config)
+
+    def _run_entities():
+        return call_llm_hybrid(
             "Extract legal entities into a JSON object with keys: people, organizations, locations, dates, plot_or_survey_numbers.",
             text_for_analysis,
             is_json=True,
             config=config
         )
-        
-    # 7. Heritage Deed Intelligence (Chauhaddi, Lineage Tree, Chain-of-Title)
-    heritage_intel = extract_heritage_deed_intelligence(text_for_analysis, config=config)
+
+    def _run_heritage():
+        return extract_heritage_deed_intelligence(text_for_analysis, config=config)
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        fut_layman = executor.submit(_run_layman)
+        fut_heritage = executor.submit(_run_heritage)
+        fut_summary = executor.submit(_run_summary) if config.get("enableSummarization") else None
+        fut_translation = executor.submit(_run_translation) if (config.get("enableTranslation") and config.get("targetLanguage") and config.get("targetLanguage") != "auto") else None
+        fut_legal = executor.submit(_run_legal) if config.get("enableLegalAnalysis") else None
+        fut_entities = executor.submit(_run_entities) if config.get("enableEntityExtraction") else None
+
+        layman_summary = fut_layman.result()
+        heritage_intel = fut_heritage.result()
+        if fut_summary:
+            summary = fut_summary.result()
+        if fut_translation:
+            translation = fut_translation.result()
+        if fut_legal:
+            legal_analysis = fut_legal.result()
+        if fut_entities:
+            entities = fut_entities.result()
     
     result_data = {
         "text": extracted_text,

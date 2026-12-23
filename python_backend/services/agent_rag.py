@@ -201,9 +201,13 @@ def vector_retrieval_node(state: AgentState) -> AgentState:
     query = state.get("reformulated_query") or state["document_text"][:500]
     vector_results = []
     
-    # Check if Supabase cloud is configured and reachable
+    # Check if Supabase cloud is configured and offline mode is not forced
     supabase_url = os.environ.get("VITE_SUPABASE_URL", "")
-    is_offline = not supabase_url or "harbkllyyyatxqwolsea" in supabase_url or "placeholder" in supabase_url
+    is_offline = (
+        os.getenv("OFFLINE_MODE", "false").lower() == "true"
+        or not supabase_url
+        or "placeholder" in supabase_url
+    )
     
     if not is_offline:
         try:

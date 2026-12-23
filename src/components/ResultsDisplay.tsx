@@ -199,7 +199,7 @@ const ResultsDisplay = ({ result }: ResultsDisplayProps) => {
     } catch (err) {
       void err;
     }
-    const stored = localStorage.getItem("vidhichakshu-offline-session");
+    const stored = localStorage.getItem("vidhichakshu_offline_session");
     if (stored) {
       try {
         const parsed = JSON.parse(stored);
